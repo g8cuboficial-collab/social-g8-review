@@ -1,8 +1,8 @@
 import re, mimetypes
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 import os, sqlite3, json, threading, time, uuid, hmac, secrets
 from datetime import datetime, timezone
-from flask import Flask, request, jsonify, send_from_directory, abort, session
+from flask import Flask, request, jsonify, send_from_directory, abort, session, redirect
 import requests
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,8 +21,8 @@ if os.getenv('LIVE_PUBLISH','0') != '0' or json.loads(os.getenv('META_ACCOUNTS',
 if os.getenv('SUPABASE_SECRET_KEY'):
  raise RuntimeError('Nao use credenciais do Supabase de producao')
 app=Flask(__name__); app.secret_key=os.getenv('SESSION_SECRET') or secrets.token_hex(32)
-app.config.update(MAX_CONTENT_LENGTH=20*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict', SESSION_COOKIE_SECURE=True)
-DB='review.db'; LOCK=threading.Lock(); LOGIN_LOCK=threading.Lock(); LOGIN_ATTEMPTS=[]
+app.config.update(MAX_CONTENT_LENGTH=20*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=True)
+CONNECTED={}; PENDING={}; DB='review.db'; LOCK=threading.Lock(); LOGIN_LOCK=threading.Lock(); LOGIN_ATTEMPTS=[]
 def db():
  c=sqlite3.connect(DB,timeout=15); c.row_factory=sqlite3.Row; return c
 with db() as c:
@@ -40,6 +40,7 @@ def auth():
 @app.after_request
 def security_headers(response):
  response.headers['Cache-Control']='no-store'
+ response.headers['Referrer-Policy']='no-referrer'
  response.headers['X-Content-Type-Options']='nosniff'
  response.headers['X-Frame-Options']='DENY'
  return response
@@ -135,8 +136,86 @@ def ready(cid,token):
  raise RuntimeError('Mídia não ficou pronta no prazo')
 def accounts():
  try:
-  a=json.loads(os.getenv('META_ACCOUNTS','{}')); return {k:v for k,v in a.items() if isinstance(v,dict)}
+  return dict(CONNECTED)
  except (ValueError,AttributeError): return {}
+
+@app.get('/api/session')
+def resume_session():
+ return jsonify(csrf=session['csrf'], notice=session.pop('meta_notice',''))
+
+def meta_config():
+ return {k:os.environ['META_'+k] for k in ('APP_ID','APP_SECRET','CONFIG_ID','REDIRECT_URI','GRAPH_VERSION')}
+
+@app.post('/api/meta/start/<client_id>')
+def meta_start(client_id):
+ with db() as c:
+  if not c.execute('SELECT 1 FROM clients WHERE id=?',(client_id,)).fetchone(): abort(404)
+ try: cfg=meta_config()
+ except KeyError: return jsonify(error='Configuração Meta incompleta'),400
+ state=secrets.token_urlsafe(32)
+ session['oauth']={'state':state,'client':client_id,'expires':time.time()+600}
+ url='https://www.facebook.com/'+cfg['GRAPH_VERSION']+'/dialog/oauth?'+urlencode({'client_id':cfg['APP_ID'],'config_id':cfg['CONFIG_ID'],'redirect_uri':cfg['REDIRECT_URI'],'response_type':'code','override_default_response_type':'true','state':state})
+ return jsonify(url=url)
+
+@app.get('/auth/meta/callback')
+def meta_callback():
+ pending=session.pop('oauth',{})
+ def finish(message):
+  session['meta_notice']=message
+  return redirect('/?meta=1',303)
+ if not pending or pending['expires']<time.time() or not hmac.compare_digest(pending['state'],request.args.get('state','')): return finish('Autorização expirada ou inválida. Tente novamente.')
+ if not request.args.get('code'): return finish('Autorização cancelada ou não concedida.')
+ try:
+  cfg=meta_config(); base='https://graph.facebook.com/'+cfg['GRAPH_VERSION']+'/'
+  r=requests.get(base+'oauth/access_token',params={'client_id':cfg['APP_ID'],'client_secret':cfg['APP_SECRET'],'redirect_uri':cfg['REDIRECT_URI'],'code':request.args['code']},timeout=30)
+  r.raise_for_status(); token=r.json()['access_token']
+  debug=graph('GET','debug_token',cfg['APP_ID']+'|'+cfg['APP_SECRET'],{'input_token':token})['data']
+  if not debug.get('is_valid') or str(debug.get('app_id'))!=cfg['APP_ID']: return finish('Token não validado pela Meta.')
+  found={}
+  for scope in debug.get('granular_scopes',[]):
+   if scope.get('scope')!='instagram_basic': continue
+   for target in scope.get('target_ids',[])[:50]:
+    if not str(target).isdigit(): continue
+    try:
+     profile=graph('GET',str(target),token,{'fields':'id,username'})
+     if profile.get('username') and profile.get('id'): found[str(profile['id'])]={'ig_id':str(profile['id']),'username':profile['username'],'token':token}
+    except Exception: continue
+  try:
+   pages=graph('GET','me/accounts',token,{'fields':'id,name,access_token,instagram_business_account{id,username}','limit':100})
+   for page in pages.get('data',[]):
+    ig=page.get('instagram_business_account') or {}; pt=page.get('access_token') or token
+    if ig.get('id') and ig.get('username'): found[str(ig['id'])]={'ig_id':str(ig['id']),'username':ig['username'],'token':pt}
+  except Exception: pass
+  if not found: return finish('Login autorizado, mas nenhuma conta profissional foi identificada. Confira os ativos e permissões da configuração Meta.')
+  key=secrets.token_urlsafe(24); now=time.time()
+  for k,v in list(PENDING.items()):
+   if v['expires']<now: PENDING.pop(k,None)
+  PENDING[key]={'client':pending['client'],'accounts':found,'expires':now+600}; session['meta_pending']=key
+  return finish('Selecione a conta do Instagram que deseja vincular.')
+ except Exception:
+  return finish('Não foi possível concluir a autorização da Meta. Confira a configuração e tente novamente.')
+
+@app.get('/api/meta/choices')
+def meta_choices():
+ v=PENDING.get(session.get('meta_pending',''),{})
+ if v.get('expires',0)<time.time(): return jsonify(choices=[])
+ return jsonify(choices=[{'id':a['ig_id'],'username':a['username']} for a in v['accounts'].values()])
+
+@app.post('/api/meta/select')
+def meta_select():
+ key=session.get('meta_pending',''); v=PENDING.get(key,{})
+ if v.get('expires',0)<time.time(): abort(400)
+ a=v['accounts'].get(str(request.json.get('id','')))
+ if not a: abort(400)
+ with db() as c:
+  if not c.execute('SELECT 1 FROM clients WHERE id=?',(v['client'],)).fetchone(): abort(404)
+ CONNECTED[v['client']]=a; PENDING.pop(key,None); session.pop('meta_pending',None)
+ return jsonify(username=a['username'])
+
+@app.post('/api/meta/disconnect/<id>')
+def meta_disconnect(id):
+ CONNECTED.pop(id,None); return jsonify(ok=True)
+
 def storage(method,path,**kwargs):
  base=os.getenv('SUPABASE_URL','').rstrip('/'); key=os.getenv('SUPABASE_SECRET_KEY','')
  if not re.fullmatch(r'https://[a-z0-9]+\.supabase\.co',base) or not key.startswith('sb_secret_'): raise RuntimeError('Configuração Supabase inválida')
