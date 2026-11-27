@@ -171,22 +171,37 @@ def meta_callback():
   r.raise_for_status(); token=r.json()['access_token']
   debug=graph('GET','debug_token',cfg['APP_ID']+'|'+cfg['APP_SECRET'],{'input_token':token})['data']
   if not debug.get('is_valid') or str(debug.get('app_id'))!=cfg['APP_ID']: return finish('Token não validado pela Meta.')
-  found={}
+  found={}; diagnostics=[]
+  def discover(path,fields,token_used):
+   try:
+    result=graph('GET',path,token_used,{'fields':fields,'limit':100})
+    rows=result.get('data',[])
+    diagnostics.append(path+': '+str(len(rows)))
+    return rows
+   except Exception as exc:
+    diagnostics.append(path+': '+(str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r'Meta HTTP \d+: [0-9?]+',str(exc)) else 'falha'))
+    return []
+  def add_profile(target,token_used):
+   if not str(target).isdigit(): return
+   try:
+    profile=graph('GET',str(target),token_used,{'fields':'id,username'})
+    if profile.get('username') and str(profile.get('id','')).isdigit():
+     found[str(profile['id'])]={'ig_id':str(profile['id']),'username':profile['username'],'token':token_used}
+   except Exception as exc:
+    diagnostics.append('perfil: '+(str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r'Meta HTTP \d+: [0-9?]+',str(exc)) else 'falha'))
+  # Unified Login grants Instagram assets directly to the integration system user.
+  for ig in discover('me/assigned_instagram_accounts','id,username',token):
+   add_profile(ig.get('id'),token)
   for scope in debug.get('granular_scopes',[]):
    if scope.get('scope')!='instagram_basic': continue
-   for target in scope.get('target_ids',[])[:50]:
-    if not str(target).isdigit(): continue
-    try:
-     profile=graph('GET',str(target),token,{'fields':'id,username'})
-     if profile.get('username') and profile.get('id'): found[str(profile['id'])]={'ig_id':str(profile['id']),'username':profile['username'],'token':token}
-    except Exception: continue
-  try:
-   pages=graph('GET','me/accounts',token,{'fields':'id,name,access_token,instagram_business_account{id,username}','limit':100})
-   for page in pages.get('data',[]):
-    ig=page.get('instagram_business_account') or {}; pt=page.get('access_token') or token
-    if ig.get('id') and ig.get('username'): found[str(ig['id'])]={'ig_id':str(ig['id']),'username':ig['username'],'token':pt}
-  except Exception: pass
-  if not found: return finish('Login autorizado, mas nenhuma conta profissional foi identificada. Confira os ativos e permissões da configuração Meta.')
+   for target in scope.get('target_ids',[])[:50]: add_profile(target,token)
+  if not found:
+   for page in discover('me/accounts','id,name,access_token,instagram_business_account{id,username}',token):
+    ig=page.get('instagram_business_account') or {}
+    add_profile(ig.get('id'),page.get('access_token') or token)
+  if not found:
+   app.logger.warning('Meta discovery: %s; token type=%s; scopes=%s', '; '.join(diagnostics)[:500],str(debug.get('type',''))[:30],','.join(x for x in debug.get('scopes',[]) if isinstance(x,str) and re.fullmatch(r'[a-z_]+',x))[:500])
+   return finish('Login autorizado, mas nenhuma conta profissional foi identificada. Diagnóstico: '+ '; '.join(diagnostics)[:300])
   key=secrets.token_urlsafe(24); now=time.time()
   for k,v in list(PENDING.items()):
    if v['expires']<now: PENDING.pop(k,None)
